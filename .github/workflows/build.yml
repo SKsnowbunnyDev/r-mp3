@@ -10,28 +10,12 @@ permissions:
 
 jobs:
   build:
-    name: Build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            binary: r_mp3
-          - os: windows-latest
-            binary: r_mp3.exe
-          - os: macos-latest
-            binary: r_mp3
+    name: Build (Windows)
+    runs-on: windows-latest
 
     steps:
       - name: Check out source
         uses: actions/checkout@v4
-
-      - name: Install Linux audio dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes libasound2-dev pkg-config
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
@@ -45,7 +29,7 @@ jobs:
       - name: Upload release binary
         uses: actions/upload-artifact@v4
         with:
-          name: r-mp3-${{ runner.os }}
-          path: target/release/${{ matrix.binary }}
+          name: r-mp3-windows
+          path: target/release/r_mp3.exe
           if-no-files-found: error
           retention-days: 14

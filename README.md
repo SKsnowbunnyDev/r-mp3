@@ -8,5 +8,7 @@ also press `a` to add a file or folder while the player is running.
 Use `Tab` to switch focus between Library and Queue. On narrow terminals, the
 focused pane fills the screen. Press `?` for the complete keyboard reference.
 
-GitHub Actions builds release binaries for Windows, macOS, and Linux on pushes
-and pull requests. Download them from the workflow run's Artifacts section.
+GitHub Actions builds a Windows release binary on pushes and pull requests.
+Download it from the workflow run's Artifacts section.
+
+[![Build](https://github.com/SKsnowbunnyDev/r-mp3/actions/workflows/build.yml/badge.svg)](https://github.com/SKsnowbunnyDev/r-mp3/actions/workflows/build.yml)
