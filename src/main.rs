@@ -12,7 +12,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, Gauge, List, ListItem, ListState, Padding, Paragraph, Wrap},
     Frame, Terminal,
 };
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
@@ -93,6 +93,8 @@ struct Theme {
     playing: Color,
     selection_bg: Color,
     border: Color,
+    background: Color,
+    surface: Color,
     no_color: bool,
 }
 
@@ -108,15 +110,19 @@ impl Theme {
                 playing: Color::Reset,
                 selection_bg: Color::Reset,
                 border: Color::Reset,
+                background: Color::Reset,
+                surface: Color::Reset,
                 no_color: true,
             }
         } else {
             Self {
-                accent: Color::Rgb(120, 180, 255),
-                muted: Color::Rgb(130, 140, 160),
-                playing: Color::Rgb(115, 220, 165),
-                selection_bg: Color::Rgb(45, 74, 110),
-                border: Color::Rgb(70, 78, 95),
+                accent: Color::Rgb(105, 190, 255),
+                muted: Color::Rgb(145, 158, 178),
+                playing: Color::Rgb(105, 220, 170),
+                selection_bg: Color::Rgb(35, 57, 79),
+                border: Color::Rgb(51, 63, 79),
+                background: Color::Rgb(13, 17, 23),
+                surface: Color::Rgb(22, 28, 37),
                 no_color: false,
             }
         }
@@ -481,12 +487,18 @@ fn pane_block<'a>(title: String, focused: bool, theme: &Theme) -> Block<'a> {
         .title(title)
         .borders(Borders::ALL)
         .border_style(Style::default().fg(if focused { theme.accent } else { theme.border }))
+        .style(Style::default().bg(theme.surface))
+        .padding(Padding::horizontal(1))
 }
 
 fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
+    frame.render_widget(
+        Block::default().style(Style::default().bg(app.theme.background)),
+        area,
+    );
     let chunks = Layout::vertical([
-        Constraint::Length(4),
+        Constraint::Length(5),
         Constraint::Min(3),
         Constraint::Length(1),
         Constraint::Length(1),
@@ -495,14 +507,21 @@ fn draw(frame: &mut Frame, app: &mut App) {
 
     let theme = &app.theme;
     let header = Block::default()
-        .title(" Now Playing ")
+        .title(" r-mp3  /  NOW PLAYING ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.accent));
+        .border_style(Style::default().fg(theme.accent))
+        .style(Style::default().bg(theme.surface))
+        .padding(Padding::horizontal(1));
     let header_inner = header.inner(chunks[0]);
     frame.render_widget(header, chunks[0]);
 
     let header_rows =
-        Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(header_inner);
+        Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(header_inner);
     let current_track = app
         .current
         .and_then(|pos| app.queue.get(pos))
@@ -514,7 +533,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
                 .to_string_lossy()
                 .into_owned()
         })
-        .unwrap_or_else(|| "Nothing playing — press a to add audio".into());
+        .unwrap_or_else(|| "Nothing playing".into());
     let paused = app.sink.as_ref().map(Sink::is_paused).unwrap_or(false);
     let playback_icon = if paused {
         "⏸ "
@@ -526,6 +545,21 @@ fn draw(frame: &mut Frame, app: &mut App) {
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(
+                "YOUR MUSIC, IN FLOW",
+                Style::default()
+                    .fg(theme.muted)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("   VOL {}%", (app.volume * 100.0).round() as u32),
+                Style::default().fg(theme.accent),
+            ),
+        ])),
+        header_rows[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
                 playback_icon,
                 Style::default()
                     .fg(theme.playing)
@@ -533,7 +567,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
             ),
             Span::styled(track_title, Style::default().add_modifier(Modifier::BOLD)),
         ])),
-        header_rows[0],
+        header_rows[1],
     );
 
     let position = app.sink.as_ref().map(Sink::get_pos);
@@ -556,12 +590,12 @@ fn draw(frame: &mut Frame, app: &mut App) {
             .ratio(progress.0)
             .label(progress.1)
             .gauge_style(Style::default().fg(theme.accent).bg(theme.border)),
-        header_rows[1],
+        header_rows[2],
     );
 
     let (library_area, queue_area) = if area.width >= 80 {
         let panes =
-            Layout::horizontal([Constraint::Length(24), Constraint::Min(0)]).split(chunks[1]);
+            Layout::horizontal([Constraint::Percentage(38), Constraint::Min(0)]).split(chunks[1]);
         (Some(panes[0]), Some(panes[1]))
     } else if app.focused_pane == Pane::Library {
         (Some(chunks[1]), None)
@@ -615,7 +649,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
         });
         if library_items.is_empty() {
             frame.render_widget(
-                Paragraph::new("Add audio with a")
+                Paragraph::new("No tracks yet\nPress a to add audio")
                     .style(Style::default().fg(theme.muted))
                     .alignment(Alignment::Center)
                     .block(pane_block(
@@ -688,7 +722,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
         });
         if queue_items.is_empty() {
             frame.render_widget(
-                Paragraph::new("Queue is empty. Choose a Library track and press Enter.")
+                Paragraph::new("Queue is empty\nSelect a Library track and press Enter")
                     .style(Style::default().fg(theme.muted))
                     .alignment(Alignment::Center)
                     .block(pane_block(
@@ -732,30 +766,41 @@ fn draw(frame: &mut Frame, app: &mut App) {
         }
     } else {
         let status = format!(
-            "{} · Shuf:{} · Rep:{} · Vol:{}% · {}",
+            "{}  ·  SHUFFLE {}  ·  REPEAT {}  ·  {}",
             if paused {
-                "⏸ Paused"
+                "⏸ PAUSED"
             } else if app.sink.is_some() {
-                "▶ Playing"
+                "▶ PLAYING"
             } else {
-                "■ Stopped"
+                "■ STOPPED"
             },
-            if app.shuffle { "On" } else { "Off" },
-            app.repeat.label(),
-            (app.volume * 100.0).round() as u32,
+            if app.shuffle { "ON" } else { "OFF" },
+            app.repeat.label().to_uppercase(),
             app.message
         );
         frame.render_widget(
-            Paragraph::new(status).style(Style::default().fg(theme.muted)),
+            Paragraph::new(status)
+                .style(Style::default().fg(theme.muted).bg(theme.surface)),
             chunks[2],
         );
     }
 
     frame.render_widget(
-        Paragraph::new(
-            "Tab pane · ↑↓ move · Enter play/add · Space pause · ←→ seek · ? help · q quit",
-        )
-        .style(Style::default().fg(theme.muted)),
+        Paragraph::new(Line::from(vec![
+            Span::styled(" TAB ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled("switch pane   ", Style::default().fg(theme.muted)),
+            Span::styled("↑↓ ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled("navigate   ", Style::default().fg(theme.muted)),
+            Span::styled("ENTER ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled("play   ", Style::default().fg(theme.muted)),
+            Span::styled("SPACE ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled("pause   ", Style::default().fg(theme.muted)),
+            Span::styled("? ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled("help   ", Style::default().fg(theme.muted)),
+            Span::styled("Q ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled("quit", Style::default().fg(theme.muted)),
+        ]))
+        .style(Style::default().bg(theme.background)),
         chunks[3],
     );
 
