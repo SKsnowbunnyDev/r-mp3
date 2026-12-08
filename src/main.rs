@@ -733,7 +733,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
         .and_then(|track_id| app.tracks.get(*track_id));
 
     let track_title = current_track
-        .map(App::display_name)
+        .map(|p| App::display_name(p))
         .unwrap_or_else(|| "Nothing playing".into());
 
     let paused = app.sink.as_ref().map(Sink::is_paused).unwrap_or(false);
@@ -819,8 +819,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
         Gauge::default()
             .ratio(ratio)
             .label(time_label)
-            .gauge_style(Style::default().fg(theme.accent).bg(theme.border))
-            .label_style(Style::default().fg(Color::White)),
+            .gauge_style(Style::default().fg(theme.accent).bg(theme.border)),
         header_rows[2],
     );
 
