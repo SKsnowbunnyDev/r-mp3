@@ -22,9 +22,168 @@ use std::{
     fs::File,
     io::{self, BufReader},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use walkdir::WalkDir;
+
+// ---------------------------------------------------------------------------
+// Real-time waveform capture
+// ---------------------------------------------------------------------------
+
+/// Number of amplitude bins kept in the rolling buffer.
+const WAVEFORM_BINS: usize = 512;
+
+/// Shared state written by the audio thread (via Source iterator) and
+/// read by the UI thread each frame.
+struct WaveformState {
+    /// Rolling peak amplitudes in chronological order (ring buffer).
+    bins: Vec<f32>,
+    /// Next write index.
+    write_pos: usize,
+    /// Peak within the current accumulation window.
+    peak: f32,
+    /// Samples collected toward the next bin.
+    count: usize,
+    /// How many interleaved samples form one display bin.
+    samples_per_bin: usize,
+}
+
+impl WaveformState {
+    fn new() -> Self {
+        Self {
+            bins: vec![0.0; WAVEFORM_BINS],
+            write_pos: 0,
+            peak: 0.0,
+            count: 0,
+            // ~512 samples ≈ 11 ms at 44.1 kHz mono; stereo is handled by
+            // only tracking every sample (still fine for visual rate).
+            samples_per_bin: 400,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.bins.fill(0.0);
+        self.write_pos = 0;
+        self.peak = 0.0;
+        self.count = 0;
+    }
+
+    fn configure_rate(&mut self, sample_rate: u32, channels: u16) {
+        // Target roughly 60–90 bins per second of audio so the display
+        // scrolls at a readable speed.
+        let ch = channels.max(1) as u32;
+        let per_sec = sample_rate.saturating_mul(ch);
+        self.samples_per_bin = (per_sec / 70).max(64) as usize;
+    }
+
+    fn push_sample(&mut self, sample: f32) {
+        let a = sample.abs();
+        if a > self.peak {
+            self.peak = a;
+        }
+        self.count += 1;
+        if self.count >= self.samples_per_bin {
+            self.bins[self.write_pos] = self.peak.min(1.0);
+            self.write_pos = (self.write_pos + 1) % self.bins.len();
+            self.peak = 0.0;
+            self.count = 0;
+        }
+    }
+
+    /// Return the most recent `width` bins in chronological order (oldest→newest).
+    fn snapshot(&self, width: usize) -> Vec<f32> {
+        let n = self.bins.len();
+        let width = width.min(n).max(1);
+        let mut out = Vec::with_capacity(width);
+        // Start from write_pos (oldest after wrap) and walk forward.
+        let start = self.write_pos;
+        // We want the last `width` written values.
+        let origin = (start + n - width) % n;
+        for i in 0..width {
+            out.push(self.bins[(origin + i) % n]);
+        }
+        out
+    }
+}
+
+/// Wraps any rodio `Source` and records amplitude peaks into shared state
+/// without altering the audio stream.
+struct VisualizerSource<S> {
+    inner: S,
+    state: Arc<Mutex<WaveformState>>,
+}
+
+impl<S> VisualizerSource<S>
+where
+    S: Source<Item = f32>,
+{
+    fn new(inner: S, state: Arc<Mutex<WaveformState>>) -> Self {
+        if let Ok(mut st) = state.lock() {
+            st.clear();
+            st.configure_rate(inner.sample_rate(), inner.channels());
+        }
+        Self { inner, state }
+    }
+}
+
+impl<S> Iterator for VisualizerSource<S>
+where
+    S: Iterator<Item = f32>,
+{
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let sample = self.inner.next()?;
+        if let Ok(mut st) = self.state.try_lock() {
+            st.push_sample(sample);
+        }
+        Some(sample)
+    }
+}
+
+impl<S> Source for VisualizerSource<S>
+where
+    S: Source<Item = f32>,
+{
+    fn current_frame_len(&self) -> Option<usize> {
+        self.inner.current_frame_len()
+    }
+
+    fn channels(&self) -> u16 {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+}
+
+/// Render a vector of 0..1 amplitudes as a block-character waveform line.
+fn render_wave_line(levels: &[f32], height_chars: &[char]) -> String {
+    let n = height_chars.len().saturating_sub(1).max(1);
+    let mut s = String::with_capacity(levels.len());
+    for &lvl in levels {
+        // Gentle boost so quiet tracks still show activity
+        let boosted = (lvl * 1.35).min(1.0);
+        let idx = (boosted * n as f32).round() as usize;
+        s.push(height_chars[idx.min(n)]);
+    }
+    s
+}
+
+fn render_wave_mirror(levels: &[f32]) -> (String, String) {
+    // Upper half grows upward; lower half is a mirror for a scope look.
+    let upper_chars = [' ', '░', '▒', '▓', '█'];
+    let lower_chars = [' ', '░', '▒', '▓', '█'];
+    let upper = render_wave_line(levels, &upper_chars);
+    let lower = render_wave_line(levels, &lower_chars);
+    (upper, lower)
+}
 
 // ---------------------------------------------------------------------------
 // Terminal lifecycle
@@ -180,25 +339,7 @@ const VINYL: &[&str] = &[
     "   '--~~~~~~--'   ",
 ];
 
-fn waveform(width: usize, t: u64, active: bool) -> String {
-    let bars = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    let mut s = String::with_capacity(width);
-    let mut state = t.wrapping_mul(0x9E37_79B9).wrapping_add(0xA5A5);
-    for i in 0..width {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1);
-        let mut v = ((state >> 33) % 8) as usize;
-        if active {
-            let mid = width as f64 / 2.0;
-            let dist = ((i as f64 - mid).abs() / mid).min(1.0);
-            let boost = ((1.0 - dist) * 3.5) as usize;
-            v = (v + boost).min(7);
-        }
-        s.push(bars[v]);
-    }
-    s
-}
+
 
 // ---------------------------------------------------------------------------
 // Application state
@@ -231,6 +372,8 @@ struct App {
     filtered_library: Vec<usize>,
     tick: u64,
     show_paths: bool,
+    /// Shared with the audio callback for real-time visualization.
+    waveform: Arc<Mutex<WaveformState>>,
 }
 
 impl App {
@@ -262,6 +405,7 @@ impl App {
             filtered_library: Vec::new(),
             tick: 0,
             show_paths: false,
+            waveform: Arc::new(Mutex::new(WaveformState::new())),
         }
     }
 
@@ -381,7 +525,9 @@ impl App {
         let duration = decoder.total_duration();
         let sink = Sink::try_new(handle)?;
         sink.set_volume(self.effective_volume());
-        sink.append(decoder);
+        // Tap samples for the real-time waveform display.
+        let visualized = VisualizerSource::new(decoder, Arc::clone(&self.waveform));
+        sink.append(visualized);
         self.sink = Some(sink);
         self.current = Some(queue_pos);
         self.selected = queue_pos;
@@ -398,6 +544,9 @@ impl App {
         self.sink = None;
         self.current = None;
         self.duration = None;
+        if let Ok(mut st) = self.waveform.lock() {
+            st.clear();
+        }
         let mut failures = Vec::new();
         for pos in candidates {
             match self.start(pos, handle) {
@@ -482,6 +631,9 @@ impl App {
             self.sink = None;
             self.current = None;
             self.duration = None;
+            if let Ok(mut st) = self.waveform.lock() {
+                st.clear();
+            }
             self.set_message(format!(
                 "Removed: {}",
                 Self::display_name(&self.tracks[removed], false)
@@ -516,6 +668,9 @@ impl App {
         self.selected = 0;
         self.current = None;
         self.duration = None;
+        if let Ok(mut st) = self.waveform.lock() {
+            st.clear();
+        }
         self.set_message("QUEUE.CLEARED");
     }
 
@@ -1129,7 +1284,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
         }
     }
 
-    // --- WAVEFORM STRIP ---
+    // --- WAVEFORM STRIP (real-time from audio samples) ---
     let wf_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.dim))
@@ -1143,9 +1298,17 @@ fn draw(frame: &mut Frame, app: &mut App) {
 
     let active = app.sink.is_some() && !paused;
     let w = wf_inner.width as usize;
-    let line1 = waveform(w, app.tick, active);
-    let line2 = waveform(w, app.tick.wrapping_add(17), active);
-    let wf_style = Style::default().fg(if active { theme.accent } else { theme.dim });
+    let levels = app
+        .waveform
+        .lock()
+        .map(|st| st.snapshot(w))
+        .unwrap_or_else(|_| vec![0.0; w]);
+    let (line1, line2) = render_wave_mirror(&levels);
+    let wf_style = Style::default().fg(if active {
+        theme.accent
+    } else {
+        theme.dim
+    });
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(Span::styled(line1, wf_style)),
