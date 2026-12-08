@@ -526,7 +526,8 @@ impl App {
         let sink = Sink::try_new(handle)?;
         sink.set_volume(self.effective_volume());
         // Tap samples for the real-time waveform display.
-        let visualized = VisualizerSource::new(decoder, Arc::clone(&self.waveform));
+        let converted = decoder.convert_samples::<f32>();
+        let visualized = VisualizerSource::new(converted, Arc::clone(&self.waveform));
         sink.append(visualized);
         self.sink = Some(sink);
         self.current = Some(queue_pos);
