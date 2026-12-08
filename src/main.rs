@@ -15,7 +15,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Gauge, List, ListItem, ListState, Padding, Paragraph, Wrap},
     Frame, Terminal,
 };
-use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
+use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source, source::SeekError};
 use std::{
     collections::HashSet,
     env,
@@ -108,7 +108,8 @@ impl WaveformState {
 }
 
 /// Wraps any rodio `Source` and records amplitude peaks into shared state
-/// without altering the audio stream.
+/// without altering the audio stream. Uses `i16` so we can wrap `Decoder`
+/// directly and preserve seeking.
 struct VisualizerSource<S> {
     inner: S,
     state: Arc<Mutex<WaveformState>>,
@@ -116,7 +117,7 @@ struct VisualizerSource<S> {
 
 impl<S> VisualizerSource<S>
 where
-    S: Source<Item = f32>,
+    S: Source<Item = i16>,
 {
     fn new(inner: S, state: Arc<Mutex<WaveformState>>) -> Self {
         if let Ok(mut st) = state.lock() {
@@ -129,14 +130,15 @@ where
 
 impl<S> Iterator for VisualizerSource<S>
 where
-    S: Iterator<Item = f32>,
+    S: Iterator<Item = i16>,
 {
-    type Item = f32;
+    type Item = i16;
 
     fn next(&mut self) -> Option<Self::Item> {
         let sample = self.inner.next()?;
         if let Ok(mut st) = self.state.try_lock() {
-            st.push_sample(sample);
+            // Normalize i16 → ~-1.0..1.0 for peak tracking.
+            st.push_sample(sample as f32 / 32768.0);
         }
         Some(sample)
     }
@@ -144,7 +146,7 @@ where
 
 impl<S> Source for VisualizerSource<S>
 where
-    S: Source<Item = f32>,
+    S: Source<Item = i16>,
 {
     fn current_frame_len(&self) -> Option<usize> {
         self.inner.current_frame_len()
@@ -160,6 +162,15 @@ where
 
     fn total_duration(&self) -> Option<Duration> {
         self.inner.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        // Forward seek to the decoder; clear stale visual data on success.
+        self.inner.try_seek(pos)?;
+        if let Ok(mut st) = self.state.lock() {
+            st.clear();
+        }
+        Ok(())
     }
 }
 
@@ -525,9 +536,8 @@ impl App {
         let duration = decoder.total_duration();
         let sink = Sink::try_new(handle)?;
         sink.set_volume(self.effective_volume());
-        // Tap samples for the real-time waveform display.
-        let converted = decoder.convert_samples::<f32>();
-        let visualized = VisualizerSource::new(converted, Arc::clone(&self.waveform));
+        // Tap samples for the real-time waveform (wraps Decoder directly so seek works).
+        let visualized = VisualizerSource::new(decoder, Arc::clone(&self.waveform));
         sink.append(visualized);
         self.sink = Some(sink);
         self.current = Some(queue_pos);
@@ -725,8 +735,14 @@ impl App {
             current.saturating_add(Duration::from_secs(amount as u64))
         };
         let target = self.duration.map_or(target, |d| target.min(d));
-        if let Err(err) = sink.try_seek(target) {
-            self.set_message(format!("Seek unsupported: {err}"));
+        match sink.try_seek(target) {
+            Ok(()) => {
+                // Drop stale waveform samples from the old position.
+                if let Ok(mut st) = self.waveform.lock() {
+                    st.clear();
+                }
+            }
+            Err(err) => self.set_message(format!("Seek unsupported: {err}")),
         }
     }
 
