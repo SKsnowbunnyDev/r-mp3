@@ -74,9 +74,9 @@ impl Repeat {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Off => "Off",
-            Self::All => "All",
-            Self::One => "One",
+            Self::Off => "OFF",
+            Self::All => "ALL",
+            Self::One => "ONE",
         }
     }
 
@@ -104,18 +104,17 @@ impl Pane {
     }
 }
 
-/// What the bottom input line is currently doing.
 #[derive(Clone, PartialEq, Eq)]
 enum InputMode {
     None,
-    /// Adding a path (`a`)
     AddPath(String),
-    /// Filtering the library (`/`)
     Filter(String),
+    SaveQueue(String),
 }
 
 struct Theme {
     accent: Color,
+    accent2: Color,
     muted: Color,
     playing: Color,
     selection_bg: Color,
@@ -123,6 +122,7 @@ struct Theme {
     background: Color,
     surface: Color,
     warn: Color,
+    dim: Color,
     no_color: bool,
 }
 
@@ -134,6 +134,7 @@ impl Theme {
         if no_color {
             Self {
                 accent: Color::Reset,
+                accent2: Color::Reset,
                 muted: Color::Reset,
                 playing: Color::Reset,
                 selection_bg: Color::Reset,
@@ -141,18 +142,22 @@ impl Theme {
                 background: Color::Reset,
                 surface: Color::Reset,
                 warn: Color::Reset,
+                dim: Color::Reset,
                 no_color: true,
             }
         } else {
+            // Phosphor / cyberpunk terminal
             Self {
-                accent: Color::Rgb(105, 190, 255),
-                muted: Color::Rgb(145, 158, 178),
-                playing: Color::Rgb(105, 220, 170),
-                selection_bg: Color::Rgb(35, 57, 79),
-                border: Color::Rgb(51, 63, 79),
-                background: Color::Rgb(13, 17, 23),
-                surface: Color::Rgb(22, 28, 37),
-                warn: Color::Rgb(255, 180, 80),
+                accent: Color::Rgb(0, 255, 100),
+                accent2: Color::Rgb(0, 220, 255),
+                muted: Color::Rgb(0, 140, 90),
+                playing: Color::Rgb(0, 255, 180),
+                selection_bg: Color::Rgb(0, 45, 28),
+                border: Color::Rgb(0, 130, 75),
+                background: Color::Rgb(0, 0, 0),
+                surface: Color::Rgb(4, 10, 7),
+                warn: Color::Rgb(255, 200, 40),
+                dim: Color::Rgb(0, 65, 40),
                 no_color: false,
             }
         }
@@ -160,43 +165,72 @@ impl Theme {
 }
 
 // ---------------------------------------------------------------------------
+// ASCII art
+// ---------------------------------------------------------------------------
+
+const VINYL: &[&str] = &[
+    "    .--~~~~--.    ",
+    "  /'          '\\  ",
+    " |  .--~~~~--.  | ",
+    " | /  (•)(•)  \\ | ",
+    " | |    ░░    | | ",
+    " |  \\  ▓▓▓▓  /  | ",
+    " |   '--▓▓--'   | ",
+    "  \\            /  ",
+    "   '--~~~~~~--'   ",
+];
+
+fn waveform(width: usize, t: u64, active: bool) -> String {
+    let bars = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let mut s = String::with_capacity(width);
+    let mut state = t.wrapping_mul(0x9E37_79B9).wrapping_add(0xA5A5);
+    for i in 0..width {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1);
+        let mut v = ((state >> 33) % 8) as usize;
+        if active {
+            let mid = width as f64 / 2.0;
+            let dist = ((i as f64 - mid).abs() / mid).min(1.0);
+            let boost = ((1.0 - dist) * 3.5) as usize;
+            v = (v + boost).min(7);
+        }
+        s.push(bars[v]);
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
 // Application state
 // ---------------------------------------------------------------------------
 
 struct App {
-    /// Canonicalized track paths. Indices into this vec are stable track IDs.
     tracks: Vec<PathBuf>,
     watched_folders: HashSet<PathBuf>,
-    /// Ordered list of track IDs currently in the playback queue.
     queue: Vec<usize>,
-    /// Selected index inside `queue`.
     selected: usize,
-    /// Selected index inside the *filtered* library view.
     library_selected: usize,
     focused_pane: Pane,
     library_state: ListState,
     queue_state: ListState,
     show_help: bool,
     theme: Theme,
-    /// Index into `queue` of the currently playing item.
     current: Option<usize>,
     sink: Option<Sink>,
     duration: Option<Duration>,
     volume: f32,
     muted: bool,
-    /// Volume before mute, so we can restore it.
     volume_before_mute: f32,
     input: InputMode,
     message: String,
     message_until: Option<Instant>,
     shuffle: bool,
     repeat: Repeat,
-    /// Track IDs already played in the current shuffle cycle.
     played: HashSet<usize>,
-    /// Current library filter (lowercase). Empty = show everything.
     filter: String,
-    /// Cached filtered library indices (into `tracks`).
     filtered_library: Vec<usize>,
+    tick: u64,
+    show_paths: bool,
 }
 
 impl App {
@@ -219,13 +253,15 @@ impl App {
             muted: false,
             volume_before_mute: 0.5,
             input: InputMode::None,
-            message: "Press a to add files · / to search · ? for help".into(),
+            message: "SYS.READY  ·  [a] add  [/] search  [?] help".into(),
             message_until: None,
             shuffle: false,
             repeat: Repeat::Off,
             played: HashSet::new(),
             filter: String::new(),
             filtered_library: Vec::new(),
+            tick: 0,
+            show_paths: false,
         }
     }
 
@@ -277,14 +313,13 @@ impl App {
         }
     }
 
-    fn display_name(path: &Path) -> String {
-        let file = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy();
+    fn display_name(path: &Path, full: bool) -> String {
+        if full {
+            return path.display().to_string();
+        }
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
         if let Some(parent) = path.parent().and_then(|p| p.file_name()) {
             let parent = parent.to_string_lossy();
-            // Keep it compact: only show last folder component.
             if !parent.is_empty() && parent != "/" {
                 return format!("{parent}/{file}");
             }
@@ -296,7 +331,6 @@ impl App {
         if !path.exists() {
             anyhow::bail!("Path does not exist: {}", path.display());
         }
-
         let files = if path.is_file() {
             if is_supported_audio(path) {
                 vec![path.canonicalize()?]
@@ -308,28 +342,24 @@ impl App {
             self.watched_folders.insert(folder.clone());
             audio_files_in_folder(&folder)?
         };
-
         Ok(self.add_files(files))
     }
 
     fn add_files(&mut self, mut files: Vec<PathBuf>) -> usize {
         files.sort();
         files.dedup();
-
         let mut added = 0;
         for file in files {
-            if self.tracks.iter().any(|existing| existing == &file) {
+            if self.tracks.iter().any(|e| e == &file) {
                 continue;
             }
             self.tracks.push(file);
             self.queue.push(self.tracks.len() - 1);
             added += 1;
         }
-
         if !self.queue.is_empty() && self.selected >= self.queue.len() {
             self.selected = self.queue.len() - 1;
         }
-
         self.rebuild_filter();
         added
     }
@@ -345,63 +375,48 @@ impl App {
     fn start(&mut self, queue_pos: usize, handle: &OutputStreamHandle) -> Result<()> {
         let track_id = *self.queue.get(queue_pos).context("Queue is empty")?;
         let path = self.tracks[track_id].clone();
-
         let file = File::open(&path).with_context(|| format!("Opening {}", path.display()))?;
         let decoder = Decoder::new(BufReader::new(file))
             .with_context(|| format!("Decoding {}", path.display()))?;
         let duration = decoder.total_duration();
-
         let sink = Sink::try_new(handle)?;
         sink.set_volume(self.effective_volume());
         sink.append(decoder);
-
         self.sink = Some(sink);
         self.current = Some(queue_pos);
         self.selected = queue_pos;
-        // Keep library selection in sync when possible.
         if let Some(pos) = self.filtered_library.iter().position(|&id| id == track_id) {
             self.library_selected = pos;
         }
         self.duration = duration;
         self.played.insert(track_id);
-        self.set_message("Playing");
-
+        self.set_message("▶ PLAYBACK.ACTIVE");
         Ok(())
     }
 
-    /// Try each candidate position at most once. Skip unreadable tracks.
     fn try_candidates(&mut self, candidates: Vec<usize>, handle: &OutputStreamHandle) {
         self.sink = None;
         self.current = None;
         self.duration = None;
-
         let mut failures = Vec::new();
-
         for pos in candidates {
             match self.start(pos, handle) {
                 Ok(()) => {
                     if !failures.is_empty() {
-                        self.set_message(format!(
-                            "Skipped {} unreadable track(s)",
-                            failures.len()
-                        ));
+                        self.set_message(format!("Skipped {} unreadable", failures.len()));
                     }
                     return;
                 }
                 Err(err) => {
                     let track_id = self.queue[pos];
-                    failures.push(format!(
-                        "{}: {err}",
-                        self.tracks[track_id].display()
-                    ));
+                    failures.push(format!("{}: {err}", self.tracks[track_id].display()));
                 }
             }
         }
-
         if failures.is_empty() {
-            self.set_message("Queue finished");
+            self.set_message("QUEUE.END");
         } else {
-            self.set_message(format!("Could not play: {}", failures.join(" | ")));
+            self.set_message(format!("ERR: {}", failures.join(" | ")));
         }
     }
 
@@ -409,42 +424,35 @@ impl App {
         if self.queue.is_empty() {
             return;
         }
-
         if automatic && self.repeat == Repeat::One {
             if let Some(current) = self.current {
                 self.try_candidates(vec![current], handle);
                 return;
             }
         }
-
         let candidates = if self.shuffle {
             let mut ids: Vec<usize> = self
                 .queue
                 .iter()
                 .copied()
-                .filter(|track_id| !self.played.contains(track_id))
+                .filter(|id| !self.played.contains(id))
                 .collect();
-
             if ids.is_empty() && self.repeat == Repeat::All {
                 self.played.clear();
                 ids = self.queue.clone();
             }
-
             ids.shuffle(&mut rand::thread_rng());
             ids.into_iter()
-                .filter_map(|id| self.queue.iter().position(|queued| *queued == id))
+                .filter_map(|id| self.queue.iter().position(|q| *q == id))
                 .collect()
         } else {
             let start = self.current.map_or(self.selected, |pos| pos + 1);
             let mut positions: Vec<usize> = (start..self.queue.len()).collect();
-
             if self.repeat == Repeat::All && start > 0 {
                 positions.extend(0..start.min(self.queue.len()));
             }
-
             positions
         };
-
         self.try_candidates(candidates, handle);
     }
 
@@ -452,17 +460,15 @@ impl App {
         if self.queue.is_empty() {
             return;
         }
-
         let pos = match self.current {
             Some(pos) if pos > 0 => pos - 1,
             Some(_) if self.repeat == Repeat::All => self.queue.len() - 1,
             Some(_) => {
-                self.set_message("Already at the start of the queue");
+                self.set_message("Already at start");
                 return;
             }
             None => self.selected.saturating_sub(1),
         };
-
         self.try_candidates((0..=pos).rev().collect(), handle);
     }
 
@@ -470,21 +476,21 @@ impl App {
         if self.selected >= self.queue.len() {
             return;
         }
-
         let removed = self.queue.remove(self.selected);
         self.played.remove(&removed);
-
         if self.current == Some(self.selected) {
             self.sink = None;
             self.current = None;
             self.duration = None;
-            self.set_message(format!("Removed: {}", Self::display_name(&self.tracks[removed])));
+            self.set_message(format!(
+                "Removed: {}",
+                Self::display_name(&self.tracks[removed], false)
+            ));
         } else if let Some(current) = self.current {
             if current > self.selected {
                 self.current = Some(current - 1);
             }
         }
-
         self.selected = if self.queue.is_empty() {
             0
         } else {
@@ -496,12 +502,11 @@ impl App {
         if self.selected >= self.queue.len() || new_pos >= self.queue.len() {
             return;
         }
-
         let current_track = self.current.map(|pos| self.queue[pos]);
         let track = self.queue.remove(self.selected);
         self.queue.insert(new_pos, track);
         self.selected = new_pos;
-        self.current = current_track.and_then(|id| self.queue.iter().position(|item| *item == id));
+        self.current = current_track.and_then(|id| self.queue.iter().position(|i| *i == id));
     }
 
     fn clear_queue(&mut self) {
@@ -511,57 +516,76 @@ impl App {
         self.selected = 0;
         self.current = None;
         self.duration = None;
-        self.set_message("Queue cleared");
+        self.set_message("QUEUE.CLEARED");
     }
 
     fn play_library_selection(&mut self, handle: &OutputStreamHandle) {
         let Some(&track_id) = self.filtered_library.get(self.library_selected) else {
             return;
         };
-
-        let queue_pos = if let Some(pos) = self.queue.iter().position(|queued| *queued == track_id)
-        {
+        let queue_pos = if let Some(pos) = self.queue.iter().position(|q| *q == track_id) {
             pos
         } else {
             self.queue.push(track_id);
             self.queue.len() - 1
         };
-
         self.selected = queue_pos;
         self.try_candidates(vec![queue_pos], handle);
+    }
+
+    fn queue_library_selection(&mut self) {
+        let Some(&track_id) = self.filtered_library.get(self.library_selected) else {
+            return;
+        };
+        if self.queue.iter().any(|q| *q == track_id) {
+            self.set_message("Already in queue");
+            return;
+        }
+        self.queue.push(track_id);
+        self.set_message(format!(
+            "Queued: {}",
+            Self::display_name(&self.tracks[track_id], false)
+        ));
+    }
+
+    fn play_random(&mut self, handle: &OutputStreamHandle) {
+        if self.filtered_library.is_empty() {
+            self.set_message("No tracks to randomize");
+            return;
+        }
+        let idx = rand::random::<usize>() % self.filtered_library.len();
+        self.library_selected = idx;
+        self.play_library_selection(handle);
     }
 
     fn seek(&mut self, amount: i64) {
         let Some(sink) = &self.sink else {
             return;
         };
-
         let current = sink.get_pos();
         let target = if amount.is_negative() {
             current.saturating_sub(Duration::from_secs(amount.unsigned_abs()))
         } else {
             current.saturating_add(Duration::from_secs(amount as u64))
         };
-
-        let target = self.duration.map_or(target, |duration| target.min(duration));
-
+        let target = self.duration.map_or(target, |d| target.min(d));
         if let Err(err) = sink.try_seek(target) {
-            self.set_message(format!("Seek not supported: {err}"));
+            self.set_message(format!("Seek unsupported: {err}"));
         }
     }
 
     fn jump_to_current_in_library(&mut self) {
         let Some(pos) = self.current else {
-            self.set_message("Nothing is playing");
+            self.set_message("Nothing playing");
             return;
         };
         let track_id = self.queue[pos];
         if let Some(idx) = self.filtered_library.iter().position(|&id| id == track_id) {
             self.library_selected = idx;
             self.focused_pane = Pane::Library;
-            self.set_message("Jumped to current track in Library");
+            self.set_message("→ CURRENT in library");
         } else {
-            self.set_message("Current track not in filtered Library");
+            self.set_message("Current track not in filter");
         }
     }
 
@@ -569,13 +593,26 @@ impl App {
         if self.muted {
             self.muted = false;
             self.volume = self.volume_before_mute;
-            self.set_message(format!("Unmuted · {}%", (self.volume * 100.0).round() as u32));
+            self.set_message(format!("UNMUTED · {}%", (self.volume * 100.0).round() as u32));
         } else {
             self.volume_before_mute = self.volume;
             self.muted = true;
-            self.set_message("Muted");
+            self.set_message("MUTED");
         }
         self.apply_volume();
+    }
+
+    fn save_queue_to(&mut self, path: &Path) {
+        use std::io::Write;
+        match File::create(path) {
+            Ok(mut f) => {
+                for &id in &self.queue {
+                    let _ = writeln!(f, "{}", self.tracks[id].display());
+                }
+                self.set_message(format!("Saved {} tracks → {}", self.queue.len(), path.display()));
+            }
+            Err(e) => self.set_message(format!("Save failed: {e}")),
+        }
     }
 
     fn finish_add_path(&mut self) {
@@ -588,23 +625,30 @@ impl App {
             let is_folder = path.is_dir();
             match self.add_path(&path) {
                 Ok(count) if is_folder => {
-                    self.set_message(format!(
-                        "Added {count} file(s) · folder will auto-update"
-                    ));
+                    self.set_message(format!("+{count} files · folder watched"));
                 }
-                Ok(count) => self.set_message(format!("Added {count} file(s)")),
-                Err(err) => self.set_message(format!("Could not add: {err}")),
+                Ok(count) => self.set_message(format!("+{count} files")),
+                Err(err) => self.set_message(format!("ERR: {err}")),
             }
         }
     }
 
     fn finish_filter(&mut self) {
-        // Keep the filter text; just leave the input mode.
         if let InputMode::Filter(q) = std::mem::replace(&mut self.input, InputMode::None) {
             self.filter = q;
             self.rebuild_filter();
-            let n = self.filtered_library.len();
-            self.set_message(format!("Filter: {} match(es)", n));
+            self.set_message(format!("FILTER · {} hits", self.filtered_library.len()));
+        }
+    }
+
+    fn finish_save(&mut self) {
+        if let InputMode::SaveQueue(path_str) = std::mem::replace(&mut self.input, InputMode::None) {
+            let path = PathBuf::from(path_str.trim());
+            if path.as_os_str().is_empty() {
+                self.set_message("Cancelled");
+                return;
+            }
+            self.save_queue_to(&path);
         }
     }
 
@@ -612,7 +656,7 @@ impl App {
         self.filter.clear();
         self.rebuild_filter();
         self.input = InputMode::None;
-        self.set_message("Filter cleared");
+        self.set_message("FILTER.CLEARED");
     }
 }
 
@@ -661,12 +705,17 @@ fn format_time(duration: Duration) -> String {
 
 fn pane_block<'a>(title: String, focused: bool, theme: &Theme) -> Block<'a> {
     Block::default()
-        .title(title)
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(if focused { theme.accent } else { theme.muted })
+                .add_modifier(Modifier::BOLD),
+        ))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(if focused {
             theme.accent
         } else {
-            theme.border
+            theme.dim
         }))
         .style(Style::default().bg(theme.surface))
         .padding(Padding::horizontal(1))
@@ -688,111 +737,108 @@ fn centered_rect(width_percent: u16, height_percent: u16, area: Rect) -> Rect {
 }
 
 // ---------------------------------------------------------------------------
-// Drawing
+// Drawing — cyberpunk / phosphor aesthetic
 // ---------------------------------------------------------------------------
 
 fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     let theme = &app.theme;
 
-    // Background
     frame.render_widget(
         Block::default().style(Style::default().bg(theme.background)),
         area,
     );
 
-    let chunks = Layout::vertical([
-        Constraint::Length(6), // now playing
-        Constraint::Min(4),    // library + queue
-        Constraint::Length(1), // status / input
-        Constraint::Length(1), // key hints
+    // Layout: top meta bar | main body (vinyl+nowplaying | lists) | waveform | status | hints
+    let root = Layout::vertical([
+        Constraint::Length(1),  // top status strip
+        Constraint::Length(11), // now-playing + vinyl
+        Constraint::Min(5),     // library / queue
+        Constraint::Length(3),  // waveform strip
+        Constraint::Length(1),  // message / input
+        Constraint::Length(1),  // key hints
     ])
     .split(area);
 
-    // ----- Header / Now Playing -----
-    let header = Block::default()
-        .title(" r-mp3 ")
+    // --- TOP STRIP ---
+    let paused = app.sink.as_ref().map(Sink::is_paused).unwrap_or(false);
+    let state_tag = if paused {
+        "PAUSED"
+    } else if app.sink.is_some() {
+        "PLAYING"
+    } else {
+        "STANDBY"
+    };
+    let top = format!(
+        " r-mp3  │  {}  │  SHUFFLE:{}  REPEAT:{}  │  TRACKS:{}  QUEUE:{}  │  VOL:{}%{} ",
+        state_tag,
+        if app.shuffle { "ON" } else { "OFF" },
+        app.repeat.label(),
+        app.tracks.len(),
+        app.queue.len(),
+        (app.volume * 100.0).round() as u32,
+        if app.muted { " [MUTE]" } else { "" },
+    );
+    frame.render_widget(
+        Paragraph::new(top).style(
+            Style::default()
+                .fg(theme.accent)
+                .bg(theme.surface)
+                .add_modifier(Modifier::BOLD),
+        ),
+        root[0],
+    );
+
+    // --- NOW PLAYING + VINYL ---
+    let np_block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.accent))
+        .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.surface))
-        .padding(Padding::horizontal(1));
-    let header_inner = header.inner(chunks[0]);
-    frame.render_widget(header, chunks[0]);
+        .title(Span::styled(
+            " ◆ NOW PLAYING ",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let np_inner = np_block.inner(root[1]);
+    frame.render_widget(np_block, root[1]);
 
-    let header_rows = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
+    let np_cols = Layout::horizontal([
+        Constraint::Length(20), // vinyl
+        Constraint::Min(20),    // info
+        Constraint::Length(22), // controls / meta
     ])
-    .split(header_inner);
+    .split(np_inner);
 
+    // Vinyl ASCII
+    let vinyl_lines: Vec<Line> = VINYL
+        .iter()
+        .map(|l| {
+            Line::from(Span::styled(
+                *l,
+                Style::default().fg(if app.sink.is_some() && !paused {
+                    theme.playing
+                } else {
+                    theme.dim
+                }),
+            ))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(vinyl_lines), np_cols[0]);
+
+    // Track info
     let current_track = app
         .current
         .and_then(|pos| app.queue.get(pos))
-        .and_then(|track_id| app.tracks.get(*track_id));
+        .and_then(|id| app.tracks.get(*id));
 
-    let track_title = current_track
-        .map(|p| App::display_name(p))
-        .unwrap_or_else(|| "Nothing playing".into());
+    let title = current_track
+        .map(|p| App::display_name(p, false))
+        .unwrap_or_else(|| "— NO SIGNAL —".into());
+    let full_path = current_track
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
 
-    let paused = app.sink.as_ref().map(Sink::is_paused).unwrap_or(false);
-    let playback_icon = if paused {
-        "⏸"
-    } else if app.sink.is_some() {
-        "▶"
-    } else {
-        "♪"
-    };
-
-    // Line 0: branding + volume
-    let vol_pct = (app.volume * 100.0).round() as u32;
-    let vol_label = if app.muted {
-        format!("MUTED  (was {vol_pct}%)")
-    } else {
-        // Simple text bar
-        let filled = (vol_pct / 10).min(10) as usize;
-        let bar = "█".repeat(filled) + &"░".repeat(10 - filled);
-        format!("VOL {bar} {vol_pct}%")
-    };
-
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                "YOUR MUSIC, IN FLOW",
-                Style::default()
-                    .fg(theme.muted)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("   "),
-            Span::styled(
-                vol_label,
-                Style::default().fg(if app.muted { theme.warn } else { theme.accent }),
-            ),
-        ])),
-        header_rows[0],
-    );
-
-    // Line 1: track title
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                format!("{playback_icon} "),
-                Style::default()
-                    .fg(theme.playing)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                track_title,
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ])),
-        header_rows[1],
-    );
-
-    // Line 2: progress gauge
     let position = app.sink.as_ref().map(Sink::get_pos);
     let (ratio, time_label) = position
         .zip(app.duration)
@@ -806,7 +852,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
             (
                 ratio,
                 format!(
-                    "{} / {}  (−{})",
+                    "{} / {}   −{}",
                     format_time(elapsed),
                     format_time(duration),
                     format_time(remaining)
@@ -815,78 +861,157 @@ fn draw(frame: &mut Frame, app: &mut App) {
         })
         .unwrap_or((0.0, "--:-- / --:--".into()));
 
+    let info_rows = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+    ])
+    .split(np_cols[1]);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                if paused {
+                    "⏸  "
+                } else if app.sink.is_some() {
+                    "▶  "
+                } else {
+                    "♪  "
+                },
+                Style::default().fg(theme.playing),
+            ),
+            Span::styled(
+                title,
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])),
+        info_rows[0],
+    );
+
+    frame.render_widget(
+        Paragraph::new(full_path).style(Style::default().fg(theme.muted)),
+        info_rows[1],
+    );
+
     frame.render_widget(
         Gauge::default()
             .ratio(ratio)
             .label(time_label)
-            .gauge_style(Style::default().fg(theme.accent).bg(theme.border)),
-        header_rows[2],
+            .gauge_style(Style::default().fg(theme.accent).bg(theme.dim)),
+        info_rows[2],
     );
 
-    // Line 3: playback mode summary
-    let mode_line = format!(
-        "{}  ·  SHUFFLE {}  ·  REPEAT {} {}",
-        if paused {
-            "PAUSED"
-        } else if app.sink.is_some() {
-            "PLAYING"
-        } else {
-            "STOPPED"
-        },
-        if app.shuffle { "ON" } else { "OFF" },
-        app.repeat.short(),
-        app.repeat.label().to_uppercase()
+    // Volume bar
+    let vol_pct = (app.volume * 100.0).round() as u32;
+    let filled = (vol_pct / 5).min(20) as usize;
+    let vol_bar = format!(
+        "VOL {}{} {:3}%{}",
+        "█".repeat(filled),
+        "░".repeat(20 - filled),
+        vol_pct,
+        if app.muted { " MUTE" } else { "" }
     );
     frame.render_widget(
-        Paragraph::new(mode_line).style(Style::default().fg(theme.muted)),
-        header_rows[3],
+        Paragraph::new(vol_bar).style(Style::default().fg(if app.muted {
+            theme.warn
+        } else {
+            theme.accent2
+        })),
+        info_rows[3],
     );
 
-    // ----- Library + Queue panes -----
-    let (library_area, queue_area) = if area.width >= 80 {
-        let panes =
-            Layout::horizontal([Constraint::Percentage(42), Constraint::Min(0)]).split(chunks[1]);
+    frame.render_widget(
+        Paragraph::new(format!(
+            "MODE  shuffle:{}  repeat:{} {}",
+            if app.shuffle { "ON " } else { "OFF" },
+            app.repeat.short(),
+            app.repeat.label()
+        ))
+        .style(Style::default().fg(theme.muted)),
+        info_rows[4],
+    );
+
+    // Right meta panel
+    let meta_lines = vec![
+        Line::from(Span::styled(
+            "┌─ CONTROLS ─────┐",
+            Style::default().fg(theme.dim),
+        )),
+        Line::from(vec![
+            Span::styled("│ ", Style::default().fg(theme.dim)),
+            Span::styled(
+                if paused { "[PAUSED]" } else if app.sink.is_some() { "[PLAY]  " } else { "[STOP]  " },
+                Style::default()
+                    .fg(theme.playing)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" │", Style::default().fg(theme.dim)),
+        ]),
+        Line::from(Span::styled(
+            "│ SPC pause/play │",
+            Style::default().fg(theme.muted),
+        )),
+        Line::from(Span::styled(
+            "│ n/p  next/prev │",
+            Style::default().fg(theme.muted),
+        )),
+        Line::from(Span::styled(
+            "│ ←→   seek 10s  │",
+            Style::default().fg(theme.muted),
+        )),
+        Line::from(Span::styled(
+            "│ +/-  volume    │",
+            Style::default().fg(theme.muted),
+        )),
+        Line::from(Span::styled(
+            "│ u    mute      │",
+            Style::default().fg(theme.muted),
+        )),
+        Line::from(Span::styled(
+            "└────────────────┘",
+            Style::default().fg(theme.dim),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(meta_lines), np_cols[2]);
+
+    // --- LIBRARY + QUEUE ---
+    let (lib_area, queue_area) = if area.width >= 80 {
+        let panes = Layout::horizontal([Constraint::Percentage(48), Constraint::Min(0)]).split(root[2]);
         (Some(panes[0]), Some(panes[1]))
     } else if app.focused_pane == Pane::Library {
-        (Some(chunks[1]), None)
+        (Some(root[2]), None)
     } else {
-        (None, Some(chunks[1]))
+        (None, Some(root[2]))
     };
 
-    // Library
-    if let Some(library_area) = library_area {
-        let filter_hint = if app.filter.is_empty() {
-            String::new()
-        } else {
-            format!("  “{}”", app.filter)
-        };
-
+    if let Some(library_area) = lib_area {
         let title = if app.filter.is_empty() {
-            format!(" Library · {} tracks ", app.tracks.len())
+            format!(" ▣ LOCAL AUDIO FILES · {} ", app.tracks.len())
         } else {
             format!(
-                " Library · {}/{}{}",
+                " ▣ LOCAL AUDIO FILES · {}/{} “{}” ",
                 app.filtered_library.len(),
                 app.tracks.len(),
-                filter_hint
+                app.filter
             )
         };
 
         if app.filtered_library.is_empty() {
-            let empty_msg = if app.tracks.is_empty() {
-                "No tracks yet\nPress a to add audio files or folders"
+            let msg = if app.tracks.is_empty() {
+                "NO FILES LOADED\n[a] add path  ·  folders auto-scan"
             } else {
-                "No matches for filter\nPress Esc or / to clear"
+                "NO MATCHES\n[Esc] clear filter"
             };
             frame.render_widget(
-                Paragraph::new(empty_msg)
+                Paragraph::new(msg)
                     .style(Style::default().fg(theme.muted))
                     .alignment(Alignment::Center)
-                    .block(pane_block(
-                        title,
-                        app.focused_pane == Pane::Library,
-                        theme,
-                    )),
+                    .block(pane_block(title, app.focused_pane == Pane::Library, theme)),
                 library_area,
             );
         } else {
@@ -899,70 +1024,60 @@ fn draw(frame: &mut Frame, app: &mut App) {
                     let is_playing = app
                         .current
                         .and_then(|pos| app.queue.get(pos))
-                        .map(|queued| *queued == track_id)
+                        .map(|q| *q == track_id)
                         .unwrap_or(false);
                     let marker = if is_playing {
                         if paused {
-                            "⏸ "
+                            "⏸"
                         } else {
-                            "▶ "
+                            "▶"
                         }
                     } else {
-                        "  "
+                        "·"
                     };
-                    let name = App::display_name(path);
+                    let name = App::display_name(path, app.show_paths);
                     let style = if is_playing {
                         Style::default()
                             .fg(theme.playing)
-                            .add_modifier(Modifier::ITALIC | Modifier::BOLD)
+                            .add_modifier(Modifier::BOLD)
                     } else {
-                        Style::default()
+                        Style::default().fg(theme.accent)
                     };
-                    // Subtle numbering
-                    let num = format!("{:3} ", view_idx + 1);
                     ListItem::new(Line::from(vec![
-                        Span::styled(num, Style::default().fg(theme.muted)),
-                        Span::styled(marker, style),
+                        Span::styled(
+                            format!("{:3} ", view_idx + 1),
+                            Style::default().fg(theme.dim),
+                        ),
+                        Span::styled(format!("{marker} "), style),
                         Span::styled(name, style),
                     ]))
                 })
                 .collect();
 
             app.library_state.select(Some(app.library_selected));
-
             let list = List::new(items)
-                .block(pane_block(
-                    title,
-                    app.focused_pane == Pane::Library,
-                    theme,
-                ))
+                .block(pane_block(title, app.focused_pane == Pane::Library, theme))
                 .highlight_style(if theme.no_color {
                     Style::default().add_modifier(Modifier::REVERSED)
                 } else {
                     Style::default()
                         .bg(theme.selection_bg)
-                        .fg(Color::White)
+                        .fg(theme.playing)
                         .add_modifier(Modifier::BOLD)
                 })
-                .highlight_symbol("›");
+                .highlight_symbol("▸");
             frame.render_stateful_widget(list, library_area, &mut app.library_state);
         }
     }
 
-    // Queue
     if let Some(queue_area) = queue_area {
-        let title = format!(" Queue · {} tracks ", app.queue.len());
-
+        let title = format!(" ▣ QUEUE · {} ", app.queue.len());
         if app.queue.is_empty() {
             frame.render_widget(
-                Paragraph::new("Queue is empty\nSelect a Library track and press Enter")
+                Paragraph::new("QUEUE EMPTY\nSelect library track + Enter")
                     .style(Style::default().fg(theme.muted))
                     .alignment(Alignment::Center)
-                    .block(pane_block(
-                        title,
-                        app.focused_pane == Pane::Queue,
-                        theme,
-                    )),
+                    .block(pane_block(title, app.focused_pane == Pane::Queue, theme)),
                 queue_area,
             );
         } else {
@@ -975,156 +1090,182 @@ fn draw(frame: &mut Frame, app: &mut App) {
                     let is_playing = app.current == Some(pos);
                     let marker = if is_playing {
                         if paused {
-                            "⏸ "
+                            "⏸"
                         } else {
-                            "▶ "
+                            "▶"
                         }
                     } else {
-                        "  "
+                        "·"
                     };
-                    let name = App::display_name(path);
+                    let name = App::display_name(path, app.show_paths);
                     let style = if is_playing {
                         Style::default()
                             .fg(theme.playing)
-                            .add_modifier(Modifier::ITALIC | Modifier::BOLD)
+                            .add_modifier(Modifier::BOLD)
                     } else {
-                        Style::default()
+                        Style::default().fg(theme.accent)
                     };
-                    let num = format!("{:3} ", pos + 1);
                     ListItem::new(Line::from(vec![
-                        Span::styled(num, Style::default().fg(theme.muted)),
-                        Span::styled(marker, style),
+                        Span::styled(format!("{:3} ", pos + 1), Style::default().fg(theme.dim)),
+                        Span::styled(format!("{marker} "), style),
                         Span::styled(name, style),
                     ]))
                 })
                 .collect();
 
             app.queue_state.select(Some(app.selected));
-
             let list = List::new(items)
-                .block(pane_block(
-                    title,
-                    app.focused_pane == Pane::Queue,
-                    theme,
-                ))
+                .block(pane_block(title, app.focused_pane == Pane::Queue, theme))
                 .highlight_style(if theme.no_color {
                     Style::default().add_modifier(Modifier::REVERSED)
                 } else {
                     Style::default()
                         .bg(theme.selection_bg)
-                        .fg(Color::White)
+                        .fg(theme.playing)
                         .add_modifier(Modifier::BOLD)
                 })
-                .highlight_symbol("›");
+                .highlight_symbol("▸");
             frame.render_stateful_widget(list, queue_area, &mut app.queue_state);
         }
     }
 
-    // ----- Status / input line -----
+    // --- WAVEFORM STRIP ---
+    let wf_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.dim))
+        .style(Style::default().bg(theme.surface))
+        .title(Span::styled(
+            " ≈ SIGNAL ",
+            Style::default().fg(theme.accent2),
+        ));
+    let wf_inner = wf_block.inner(root[3]);
+    frame.render_widget(wf_block, root[3]);
+
+    let active = app.sink.is_some() && !paused;
+    let w = wf_inner.width as usize;
+    let line1 = waveform(w, app.tick, active);
+    let line2 = waveform(w, app.tick.wrapping_add(17), active);
+    let wf_style = Style::default().fg(if active { theme.accent } else { theme.dim });
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(line1, wf_style)),
+            Line::from(Span::styled(line2, wf_style)),
+        ]),
+        wf_inner,
+    );
+
+    // --- MESSAGE / INPUT ---
     match &app.input {
         InputMode::AddPath(s) => {
-            let prompt = format!(" Add path: {s}█");
             frame.render_widget(
-                Paragraph::new(prompt).style(Style::default().fg(theme.accent).bg(theme.surface)),
-                chunks[2],
+                Paragraph::new(format!(" ▸ ADD PATH: {s}█"))
+                    .style(Style::default().fg(theme.accent).bg(theme.surface)),
+                root[4],
             );
         }
         InputMode::Filter(s) => {
-            let prompt = format!(" Filter library: {s}█  (Enter apply · Esc clear)");
             frame.render_widget(
-                Paragraph::new(prompt).style(Style::default().fg(theme.accent).bg(theme.surface)),
-                chunks[2],
+                Paragraph::new(format!(" ▸ FILTER: {s}█  [Enter] apply  [Esc] clear"))
+                    .style(Style::default().fg(theme.accent2).bg(theme.surface)),
+                root[4],
+            );
+        }
+        InputMode::SaveQueue(s) => {
+            frame.render_widget(
+                Paragraph::new(format!(" ▸ SAVE QUEUE TO: {s}█"))
+                    .style(Style::default().fg(theme.warn).bg(theme.surface)),
+                root[4],
             );
         }
         InputMode::None => {
-            // Expire old messages
             if let Some(until) = app.message_until {
                 if Instant::now() > until {
                     app.message = if app.filter.is_empty() {
-                        "Press / to search · a to add · ? for help".into()
+                        "SYS.READY  ·  [/] search  [a] add  [S] save queue  [?] help".into()
                     } else {
-                        format!("Filter active: “{}” · Esc to clear", app.filter)
+                        format!("FILTER ACTIVE “{}”  ·  [Esc] clear", app.filter)
                     };
                     app.message_until = None;
                 }
             }
-
-            let status = format!(
-                " {}  ·  {}",
-                if paused {
-                    "⏸ PAUSED"
-                } else if app.sink.is_some() {
-                    "▶ PLAYING"
-                } else {
-                    "■ STOPPED"
-                },
-                app.message
-            );
             frame.render_widget(
-                Paragraph::new(status)
-                    .style(Style::default().fg(theme.muted).bg(theme.surface)),
-                chunks[2],
+                Paragraph::new(format!(" {state_tag}  ·  {}", app.message)).style(
+                    Style::default()
+                        .fg(theme.muted)
+                        .bg(theme.surface),
+                ),
+                root[4],
             );
         }
     }
 
-    // ----- Key hints footer -----
+    // --- KEY HINTS ---
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(" TAB", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::styled(" pane  ", Style::default().fg(theme.muted)),
-            Span::styled("↑↓", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::styled(" nav  ", Style::default().fg(theme.muted)),
+            Span::styled(" pane ", Style::default().fg(theme.dim)),
             Span::styled("⏎", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::styled(" play  ", Style::default().fg(theme.muted)),
+            Span::styled(" play ", Style::default().fg(theme.dim)),
             Span::styled("SPC", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::styled(" pause  ", Style::default().fg(theme.muted)),
+            Span::styled(" pause ", Style::default().fg(theme.dim)),
             Span::styled("/", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::styled(" search  ", Style::default().fg(theme.muted)),
+            Span::styled(" find ", Style::default().fg(theme.dim)),
+            Span::styled("o", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(" queue ", Style::default().fg(theme.dim)),
+            Span::styled("R", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(" random ", Style::default().fg(theme.dim)),
+            Span::styled("S", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(" save ", Style::default().fg(theme.dim)),
             Span::styled("?", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::styled(" help  ", Style::default().fg(theme.muted)),
+            Span::styled(" help ", Style::default().fg(theme.dim)),
             Span::styled("q", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::styled(" quit", Style::default().fg(theme.muted)),
+            Span::styled(" quit", Style::default().fg(theme.dim)),
         ]))
         .style(Style::default().bg(theme.background)),
-        chunks[3],
+        root[5],
     );
 
-    // ----- Help overlay -----
+    // --- HELP OVERLAY ---
     if app.show_help {
-        let popup = centered_rect(72, 78, area);
+        let popup = centered_rect(74, 80, area);
         frame.render_widget(Clear, popup);
         frame.render_widget(
             Paragraph::new(
                 "\
-  PLAYBACK                          LIBRARY & QUEUE
-  Space       Pause / resume        Tab         Switch pane
-  Enter       Play selection        ↑ ↓ / j k   Move selection
-  n / p       Next / previous       Home / End  First / last
-  ← / →       Seek ±10 s            PgUp / PgDn Page up / down
-  , / .       Seek ±30 s            g           Jump to current
-  + / -       Volume up / down      < / >       Reorder queue item
-  u           Mute / unmute         d           Remove from queue
-  s           Toggle shuffle        m           Clear queue
-  r           Cycle repeat mode
+  PLAYBACK                            LIBRARY & QUEUE
+  Space       Pause / resume          Tab         Switch pane
+  Enter       Play selection          ↑ ↓ / j k   Move
+  n / p       Next / previous         Home / End  First / last
+  ← / →       Seek ±10 s              PgUp / PgDn Page
+  , / .       Seek ±30 s              g           Jump to current
+  + / -       Volume                  < / >       Reorder queue
+  u           Mute / unmute           d           Remove from queue
+  s           Toggle shuffle          m           Clear queue
+  r           Cycle repeat            o           Queue without play
+  R           Play random from filter
 
-  FILES                             SEARCH
-  a           Add file or folder    /           Filter library
-              (folders auto-scan)   Enter       Apply filter
-  Esc         Cancel input          Esc         Clear filter
+  FILES                               SEARCH / VIEW
+  a           Add file or folder      /           Filter library
+  S           Save queue to file      Esc         Clear filter
+              (paths, one per line)   P           Toggle full paths
 
-  ?           Toggle this help      q           Quit
+  ?           Toggle this help        q           Quit
 ",
             )
             .alignment(Alignment::Left)
             .wrap(Wrap { trim: false })
-            .style(Style::default().fg(Color::White))
+            .style(Style::default().fg(theme.accent))
             .block(
                 Block::default()
-                    .title(" Help · press ? or Esc to close ")
+                    .title(Span::styled(
+                        " ▣ HELP  ·  ? or Esc to close ",
+                        Style::default()
+                            .fg(theme.playing)
+                            .add_modifier(Modifier::BOLD),
+                    ))
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(theme.accent))
-                    .style(Style::default().bg(theme.surface))
+                    .style(Style::default().bg(Color::Rgb(0, 8, 5)))
                     .padding(Padding::uniform(1)),
             ),
             popup,
@@ -1144,26 +1285,25 @@ fn run(
     let mut next_folder_scan = Instant::now() + Duration::from_secs(2);
 
     loop {
+        app.tick = app.tick.wrapping_add(1);
         terminal.draw(|frame| draw(frame, app))?;
 
-        // Periodic folder rescan
         if Instant::now() >= next_folder_scan {
             match app.refresh_watched_folders() {
                 Ok(count) if count > 0 => {
-                    app.set_message(format!("Found {count} new audio file(s)"));
+                    app.set_message(format!("+{count} new files detected"));
                 }
                 Ok(_) => {}
-                Err(err) => app.set_message(format!("Scan error: {err}")),
+                Err(err) => app.set_message(format!("Scan err: {err}")),
             }
             next_folder_scan = Instant::now() + Duration::from_secs(2);
         }
 
-        // Auto-advance when track ends
         if app.sink.as_ref().map(Sink::empty).unwrap_or(false) {
             app.next(handle, true);
         }
 
-        if !event::poll(Duration::from_millis(120))? {
+        if !event::poll(Duration::from_millis(80))? {
             continue;
         }
 
@@ -1174,7 +1314,6 @@ fn run(
             continue;
         }
 
-        // Help takes priority
         if app.show_help {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
                 app.show_help = false;
@@ -1182,9 +1321,8 @@ fn run(
             continue;
         }
 
-        // Input modes
         match &mut app.input {
-            InputMode::AddPath(buf) | InputMode::Filter(buf) => {
+            InputMode::AddPath(buf) | InputMode::Filter(buf) | InputMode::SaveQueue(buf) => {
                 match key.code {
                     KeyCode::Esc => {
                         if matches!(app.input, InputMode::Filter(_)) {
@@ -1194,13 +1332,12 @@ fn run(
                             app.set_message("Cancelled");
                         }
                     }
-                    KeyCode::Enter => {
-                        if matches!(app.input, InputMode::AddPath(_)) {
-                            app.finish_add_path();
-                        } else {
-                            app.finish_filter();
-                        }
-                    }
+                    KeyCode::Enter => match app.input {
+                        InputMode::AddPath(_) => app.finish_add_path(),
+                        InputMode::Filter(_) => app.finish_filter(),
+                        InputMode::SaveQueue(_) => app.finish_save(),
+                        InputMode::None => {}
+                    },
                     KeyCode::Backspace => {
                         buf.pop();
                     }
@@ -1214,24 +1351,32 @@ fn run(
             InputMode::None => {}
         }
 
-        // Global keys
         match key.code {
             KeyCode::Char('q') => break,
             KeyCode::Char('?') => app.show_help = true,
             KeyCode::Tab => app.focused_pane = app.focused_pane.other(),
             KeyCode::Char('a') => app.input = InputMode::AddPath(String::new()),
+            KeyCode::Char('S') => app.input = InputMode::SaveQueue(String::new()),
             KeyCode::Char('/') => {
                 app.focused_pane = Pane::Library;
                 app.input = InputMode::Filter(app.filter.clone());
+            }
+            KeyCode::Char('P') => {
+                app.show_paths = !app.show_paths;
+                app.set_message(if app.show_paths {
+                    "Full paths ON"
+                } else {
+                    "Compact names ON"
+                });
             }
             KeyCode::Char(' ') => {
                 if let Some(sink) = &app.sink {
                     if sink.is_paused() {
                         sink.play();
-                        app.set_message("Resumed");
+                        app.set_message("▶ RESUMED");
                     } else {
                         sink.pause();
-                        app.set_message("Paused");
+                        app.set_message("⏸ PAUSED");
                     }
                 } else if app.focused_pane == Pane::Library {
                     app.play_library_selection(handle);
@@ -1242,20 +1387,23 @@ fn run(
             KeyCode::Char('n') => app.next(handle, false),
             KeyCode::Char('p') => app.previous(handle),
             KeyCode::Char('d') if app.focused_pane == Pane::Queue => app.remove_selected(),
-            KeyCode::Char('d') => app.set_message("Focus the Queue to remove a track"),
+            KeyCode::Char('d') => app.set_message("Focus Queue to remove"),
             KeyCode::Char('m') => app.clear_queue(),
             KeyCode::Char('u') => app.toggle_mute(),
+            KeyCode::Char('o') if app.focused_pane == Pane::Library => app.queue_library_selection(),
+            KeyCode::Char('o') => app.set_message("Focus Library to queue track"),
+            KeyCode::Char('R') => app.play_random(handle),
             KeyCode::Char('s') => {
                 app.shuffle = !app.shuffle;
                 app.played.clear();
                 app.set_message(format!(
-                    "Shuffle {}",
-                    if app.shuffle { "enabled" } else { "disabled" }
+                    "SHUFFLE {}",
+                    if app.shuffle { "ON" } else { "OFF" }
                 ));
             }
             KeyCode::Char('r') => {
                 app.repeat = app.repeat.next();
-                app.set_message(format!("Repeat: {}", app.repeat.label()));
+                app.set_message(format!("REPEAT {}", app.repeat.label()));
             }
             KeyCode::Char('g') => app.jump_to_current_in_library(),
             KeyCode::Left => app.seek(-10),
@@ -1268,12 +1416,12 @@ fn run(
                     app.muted = false;
                 }
                 app.apply_volume();
-                app.set_message(format!("Volume {}%", (app.volume * 100.0).round() as u32));
+                app.set_message(format!("VOL {}%", (app.volume * 100.0).round() as u32));
             }
             KeyCode::Char('-') => {
                 app.volume = (app.volume - 0.05).max(0.0);
                 app.apply_volume();
-                app.set_message(format!("Volume {}%", (app.volume * 100.0).round() as u32));
+                app.set_message(format!("VOL {}%", (app.volume * 100.0).round() as u32));
             }
             KeyCode::Char('<') if app.focused_pane == Pane::Queue => {
                 app.move_selected(app.selected.saturating_sub(1));
@@ -1284,7 +1432,7 @@ fn run(
                 }
             }
             KeyCode::Char('<') | KeyCode::Char('>') => {
-                app.set_message("Focus the Queue to reorder tracks");
+                app.set_message("Focus Queue to reorder");
             }
             KeyCode::Home => match app.focused_pane {
                 Pane::Library => app.library_selected = 0,
@@ -1340,7 +1488,6 @@ fn run(
                 }
                 Pane::Queue => {}
             },
-            // Ctrl+C also quits cleanly
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
             _ => {}
         }
@@ -1348,10 +1495,6 @@ fn run(
 
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Entry point
-// ---------------------------------------------------------------------------
 
 fn main() -> Result<()> {
     let (_stream, stream_handle) =
@@ -1362,16 +1505,13 @@ fn main() -> Result<()> {
         let path = Path::new(&arg);
         match app.add_path(path) {
             Ok(count) if path.is_dir() => {
-                app.set_message(format!(
-                    "Loaded {count} file(s) · folder will auto-update"
-                ));
+                app.set_message(format!("Loaded {count} · folder watched"));
             }
-            Ok(count) => app.set_message(format!("Loaded {count} file(s)")),
-            Err(err) => app.set_message(format!("Could not load {arg}: {err}")),
+            Ok(count) => app.set_message(format!("Loaded {count} files")),
+            Err(err) => app.set_message(format!("Load err {arg}: {err}")),
         }
     }
 
-    // Guard must outlive the terminal so cleanup order is correct.
     let _terminal_guard = TerminalGuard::new()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
